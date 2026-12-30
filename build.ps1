@@ -21,6 +21,7 @@ if (-not $SkipSetup)
 Set-Content -Path ".\buildtime.py" -Value "buildTime = '$(Get-Date -Format 'yyyyMMdd_HHmmss')'" -Encoding UTF8
 
 nuitka --standalone `
+--assume-yes-for-downloads `
 --windows-uac-admin `
 --windows-console-mode=disable `
 --lto=yes `
