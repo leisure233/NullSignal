@@ -15,7 +15,7 @@ import pystray
 from systemhotkey import *
 from buildtime import buildTime
 from config import getIconPath
-from win32utils import verifyDriverFiles, executeBlackoutSequence
+from win32utils import executeBlackoutSequence, forceRestorePhysicalDisplays
 from powerchecker import fetchPowerRequests
 from systemtray import SystemTray
 
@@ -43,6 +43,12 @@ class NullSignalApp:
         self.root.rowconfigure(1, weight=1)
 
         self.isRunningBlackout = False
+        self.blackoutStopEvent = None
+        self.forceRestoreEvent = None
+        self.blackoutThread = None
+        self._quitting = False
+        self._cleanupFailed = False
+        self._forceRestoreInProgress = False
 
         # 主界面
         self.initUi()
@@ -73,27 +79,75 @@ class NullSignalApp:
 
     def updateProgressText(self, text, color='orange'):
         '''线程安全的状态文本更新方法'''
-        self.root.after(0, lambda: self.statusLabel.config(text=text, foreground=color))
+        try:
+            self.root.after(0, lambda: self.statusLabel.config(text=text, foreground=color))
+        except Exception:
+            # 退出过程中窗口可能已销毁，忽略迟到的进度回调。
+            pass
 
     def initSystemTray(self):
         enumList = [
-            pystray.MenuItem('触发硬件黑屏(Ctrl+Shift+Alt+A)', lambda icon, item: self.root.after(0, self.sleepButton.invoke)),
+            pystray.MenuItem('触发/恢复硬件黑屏(Ctrl+Shift+Alt+A)', lambda icon, item: self.root.after(0, self.toggleBlackout)),
+            pystray.MenuItem('强制恢复物理显示器（覆盖UU隐私）', lambda icon, item: self.root.after(0, self.forceRestoreBlackout)),
             pystray.MenuItem('退出程序', lambda icon, item: self.quitApp())
         ]
         self.systemTray = SystemTray(self.root, self.iconPath, self.fullName, enumList)
 
     def quitApp(self):
+        self.root.after(0, self._beginQuit)
+
+    def _beginQuit(self):
+        if self._forceRestoreInProgress:
+            self._quitting = True
+            self.statusLabel.config(text='正在等待恢复物理显示器后退出...', foreground='orange')
+            self.root.after(50, self._waitForForceRestoreQuit)
+            return
+        if self._cleanupFailed:
+            messagebox.showwarning(
+                "无法退出",
+                "物理显示器尚未恢复，程序不能退出。\n请点击“重试恢复物理显示器”或使用托盘“强制恢复物理显示器”。",
+            )
+            return
+        self._quitting = True
+        if self.isRunningBlackout and self.blackoutStopEvent is not None:
+            # 退出前先停止黑屏并等待物理显示器恢复，避免进程结束后遗留虚拟屏。
+            self.blackoutStopEvent.set()
+            self.statusLabel.config(text='正在恢复显示后退出...', foreground='orange')
+            # 必须等工作线程完成物理屏恢复/虚拟屏清理后再销毁窗口，不能按固定超时强杀。
+            self.root.after(50, self._waitForQuit)
+            return
+        self._finishQuit()
+
+    def _waitForForceRestoreQuit(self):
+        if self._forceRestoreInProgress:
+            self.root.after(50, self._waitForForceRestoreQuit)
+        elif self._cleanupFailed:
+            self._quitting = False
+        else:
+            self._finishQuit()
+
+    def _waitForQuit(self):
+        if not self.isRunningBlackout:
+            if self._cleanupFailed:
+                return
+            self._finishQuit()
+        else:
+            self.root.after(50, self._waitForQuit)
+
+    def _finishQuit(self):
+        if self._cleanupFailed:
+            return
         self.hotkey.stop()
         if self.systemTray is not None:
             self.systemTray.stopSystemTray()
-        self.root.after(0, self.root.destroy)
+        self.root.destroy()
 
     def initUi(self):
         # 顶栏控制面板
         self.topPanel = ttk.Frame(self.root, padding=10)
         self.topPanel.grid(row=0, column=0, sticky='ew')
 
-        self.sleepButton = ttk.Button(self.topPanel, text=' 触发硬件黑屏(Ctrl+Shift+Alt+A) ', command=self.triggerBlackout)
+        self.sleepButton = ttk.Button(self.topPanel, text=' 触发硬件黑屏(Ctrl+Shift+Alt+A) ', command=self.toggleBlackout)
         self.sleepButton.pack(side=tk.LEFT, padx=5)
 
         self.refreshButton = ttk.Button(self.topPanel, text='刷新阻止程序', command=self.refreshBlockerStatus)
@@ -139,38 +193,117 @@ class NullSignalApp:
                 self.isStartup.set(True)
                 messagebox.showerror("错误", f"取消开机自启动失败: {err}")
 
+    def toggleBlackout(self):
+        '''切换硬件黑屏：未运行时启动，运行中则请求恢复显示。'''
+        if self._cleanupFailed:
+            self.forceRestoreBlackout()
+            return
+        if self.isRunningBlackout:
+            self.requestStopBlackout()
+        else:
+            self.triggerBlackout()
+
     def triggerBlackout(self):
         '''立即启动黑屏序列'''
-        if self.isRunningBlackout:
+        if self.isRunningBlackout or self._cleanupFailed:
             return
 
-        filesOk, errText = verifyDriverFiles()
-        if not filesOk:
-            messagebox.showerror("驱动文件缺失", f"无法启动黑屏切换：\n{errText}\n\n使用 Nuitka 打包时请包含 --include-data-dir=usbmmidd_v2=usbmmidd_v2 参数。")
-            return
-
-        self.sleepButton.config(state=tk.DISABLED)
         self.root.update_idletasks()
         self.isRunningBlackout = True
+        self.blackoutStopEvent = threading.Event()
+        self.forceRestoreEvent = threading.Event()
+        self.sleepButton.config(text=' 恢复显示(Ctrl+Shift+Alt+A) ')
         self.updateProgressText('正在初始化...', 'orange')
-        
-        executeBlackoutSequence(
+
+        self.blackoutThread = executeBlackoutSequence(
             onProgressCallback=self.updateProgressText,
             onCompleteCallback=self.onBlackoutComplete,
-            onErrorCallback=self.onBlackoutError
+            onErrorCallback=self.onBlackoutError,
+            stopEvent=self.blackoutStopEvent,
+            forceRestoreEvent=self.forceRestoreEvent,
         )
-        self.sleepButton.config(state=tk.NORMAL)
+
+    def requestStopBlackout(self):
+        '''显式退出黑屏（快捷键/按钮/托盘），不会与 UU 的隐私黑屏抢显示。'''
+        if not self.isRunningBlackout or self.blackoutStopEvent is None:
+            return
+        self.blackoutStopEvent.set()
+        self.sleepButton.config(text=' 正在恢复显示... ', state=tk.DISABLED)
+        self.statusLabel.config(text='正在恢复显示...', foreground='orange')
+
+    def forceRestoreBlackout(self):
+        '''显式强制恢复物理显示器，覆盖 UU 隐私黑屏或清理残留虚拟屏。'''
+        if self.isRunningBlackout and self.blackoutStopEvent is not None:
+            if self.forceRestoreEvent is not None:
+                self.forceRestoreEvent.set()
+            self.requestStopBlackout()
+            return
+        if self._forceRestoreInProgress:
+            return
+        self._forceRestoreInProgress = True
+        threading.Thread(target=self._forceRestoreWorker, daemon=True).start()
+
+    def _forceRestoreWorker(self):
+        try:
+            forceRestorePhysicalDisplays()
+        except Exception as e:
+            self.root.after(0, lambda: self._onForceRestoreFailure(e))
+        else:
+            self.root.after(0, self._onForceRestoreSuccess)
+
+    def _onForceRestoreFailure(self, error):
+        self._forceRestoreInProgress = False
+        # 强制恢复失败同样可能遗留虚拟屏，必须阻止退出并保留重试入口。
+        self._cleanupFailed = True
+        self.sleepButton.config(text=' 重试恢复物理显示器 ', state=tk.NORMAL)
+        self.statusLabel.config(text='恢复失败：虚拟屏仍在使用，请重试恢复', foreground='red')
+        messagebox.showerror('恢复失败', f'强制恢复物理显示器失败:\n{error}')
+
+    def _onForceRestoreSuccess(self):
+        self._forceRestoreInProgress = False
+        self._cleanupFailed = False
+        self.resetUiState()
+        self.statusLabel.config(text='已强制恢复物理显示器', foreground='green')
 
     def onBlackoutError(self, errorMsg):
         '''黑屏执行异常时的回调'''
-        self.root.after(0, lambda: messagebox.showerror("错误", f"黑屏过程中发生错误:\n{errorMsg}"))
+        if not self._quitting:
+            self.root.after(0, lambda: messagebox.showerror("错误", f"黑屏过程中发生错误:\n{errorMsg}"))
 
-    def onBlackoutComplete(self):
-        self.root.after(0, self.resetUiState)
+    def onBlackoutComplete(self, success=True):
+        try:
+            self.root.after(0, lambda: self._onBlackoutFinished(success))
+        except Exception:
+            pass
+
+    def _onBlackoutFinished(self, success):
+        if success:
+            self.resetUiState()
+            return
+
+        # 恢复失败时保留虚拟屏，并禁止退出；用户可重试或使用“强制恢复物理显示器”。
+        wasQuitting = self._quitting
+        self._quitting = False
+        self._cleanupFailed = True
+        self.isRunningBlackout = False
+        self.blackoutStopEvent = None
+        self.forceRestoreEvent = None
+        self.blackoutThread = None
+        self.sleepButton.config(text=' 重试恢复物理显示器 ', state=tk.NORMAL)
+        self.statusLabel.config(text='恢复失败：虚拟屏仍在使用，请重试恢复', foreground='red')
+        if wasQuitting:
+            messagebox.showwarning(
+                "恢复失败",
+                "物理显示器未能恢复，程序不会退出。\n已保留虚拟屏，请点击“重试恢复物理显示器”或使用托盘“强制恢复物理显示器”。",
+            )
 
     def resetUiState(self):
+        self._cleanupFailed = False
         self.isRunningBlackout = False
-        self.sleepButton.config(state=tk.NORMAL)
+        self.blackoutStopEvent = None
+        self.forceRestoreEvent = None
+        self.blackoutThread = None
+        self.sleepButton.config(text=' 触发硬件黑屏(Ctrl+Shift+Alt+A) ', state=tk.NORMAL)
         self.statusLabel.config(text='就绪', foreground='gray')
 
     def refreshBlockerStatus(self):

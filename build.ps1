@@ -1,10 +1,22 @@
+param(
+    [switch]$SkipSetup
+)
+
+$ErrorActionPreference = "Stop"
 $startTime = Get-Date
 
-py -3.14 -m venv venv
-.\venv\Scripts\Activate.ps1
-python.exe -m pip install --upgrade pip
-pip install -r requirements.txt
-pip install nuitka==4.4
+if (-not $SkipSetup)
+{
+    py -3.14 -m venv venv
+    if ($LASTEXITCODE -ne 0) { throw "创建 Python 3.14 虚拟环境失败" }
+    .\venv\Scripts\Activate.ps1
+    python.exe -m pip install --upgrade pip
+    if ($LASTEXITCODE -ne 0) { throw "升级 pip 失败" }
+    pip install -r requirements.txt
+    if ($LASTEXITCODE -ne 0) { throw "安装项目依赖失败" }
+    pip install nuitka==4.4
+    if ($LASTEXITCODE -ne 0) { throw "安装 Nuitka 4.4 失败" }
+}
 
 Set-Content -Path ".\buildtime.py" -Value "buildTime = '$(Get-Date -Format 'yyyyMMdd_HHmmss')'" -Encoding UTF8
 
@@ -59,4 +71,5 @@ if ($LASTEXITCODE -eq 0 -and (Test-Path $targetExe))
     Write-Host "`n[✔] 所有资源处理完毕，程序构建总用时：$($elapsedTime.TotalSeconds) 秒" -ForegroundColor Cyan
 } else {
     Write-Error "`n[❌] Nuitka 打包失败或未能生成最终 EXE 文件，已终止后续复制流程。"
+    exit 1
 }
