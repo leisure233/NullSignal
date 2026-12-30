@@ -1,6 +1,6 @@
 """
 file: localinput.py
-description: 基于 Raw Input 的本机鼠标活动检测，过滤 UU 远程虚拟输入
+description: 基于 Raw Input 的本机键盘/鼠标活动检测，过滤 UU 远程虚拟输入
 copyright: Copyright (c) 2026 IYATT-yx.
            Licensed under the MIT License. See LICENSE file in the project root for full license information.
 """
@@ -10,7 +10,7 @@ import time
 import uuid
 from ctypes import wintypes
 
-from displaypolicy import isKnownLocalMouseDevice, isRemoteMouseDevice
+from displaypolicy import isKnownLocalInputDevice, isRemoteMouseDevice
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -22,8 +22,12 @@ WM_DESTROY = 0x0002
 RID_INPUT = 0x10000003
 RIDI_DEVICENAME = 0x20000007
 RIM_TYPEMOUSE = 0
+RIM_TYPEKEYBOARD = 1
 RIDEV_INPUTSINK = 0x00000100
 RIDEV_DEVNOTIFY = 0x00002000
+WM_KEYDOWN = 0x0100
+WM_SYSKEYDOWN = 0x0104
+RI_KEY_BREAK = 0x01
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
@@ -80,6 +84,21 @@ class RAWINPUT(ctypes.Structure):
     _fields_ = [("header", RAWINPUTHEADER), ("mouse", RAWMOUSE)]
 
 
+class RAWKEYBOARD(ctypes.Structure):
+    _fields_ = [
+        ("MakeCode", wintypes.USHORT),
+        ("Flags", wintypes.USHORT),
+        ("Reserved", wintypes.USHORT),
+        ("VKey", wintypes.USHORT),
+        ("Message", wintypes.UINT),
+        ("ExtraInformation", wintypes.ULONG),
+    ]
+
+
+class RAWINPUTKEYBOARD(ctypes.Structure):
+    _fields_ = [("header", RAWINPUTHEADER), ("keyboard", RAWKEYBOARD)]
+
+
 class RAWINPUTDEVICELIST(ctypes.Structure):
     _fields_ = [("hDevice", wintypes.HANDLE), ("dwType", wintypes.UINT)]
 
@@ -131,8 +150,8 @@ def rawInputDeviceName(deviceHandle) -> str:
     return buffer.value
 
 
-def listRawMouseDeviceNames():
-    """枚举当前存在的 Raw Input 鼠标设备名，作为本机设备白名单基线。"""
+def listRawInputDeviceNames(deviceType: int):
+    """枚举指定类型的 Raw Input 设备名（鼠标=0，键盘=1）。"""
     count = wintypes.UINT(0)
     if user32.GetRawInputDeviceList(None, ctypes.byref(count), ctypes.sizeof(RAWINPUTDEVICELIST)) == 0xFFFFFFFF:
         return set()
@@ -144,7 +163,7 @@ def listRawMouseDeviceNames():
         return set()
     names = set()
     for device in devices[:count.value]:
-        if device.dwType != RIM_TYPEMOUSE:
+        if device.dwType != deviceType:
             continue
         name = rawInputDeviceName(device.hDevice)
         if name:
@@ -152,11 +171,27 @@ def listRawMouseDeviceNames():
     return names
 
 
+def listRawMouseDeviceNames():
+    """枚举当前存在的 Raw Input 鼠标设备名，作为本机设备白名单基线。"""
+    return listRawInputDeviceNames(RIM_TYPEMOUSE)
+
+
+def listRawKeyboardDeviceNames():
+    """枚举当前存在的 Raw Input 键盘设备名，作为本机设备白名单基线。"""
+    return listRawInputDeviceNames(RIM_TYPEKEYBOARD)
+
+
+def _currentRawInputDeviceNames():
+    return listRawInputDeviceNames(RIM_TYPEMOUSE) | listRawInputDeviceNames(RIM_TYPEKEYBOARD)
+
+
 class LocalMouseMonitor:
-    """在后台消息线程监听 Raw Input，只记录非远程虚拟鼠标的本机活动。"""
+    """在后台消息线程监听 Raw Input，只记录本机物理键盘/鼠标的活动。"""
 
     def __init__(self):
         self.available = False
+        self.mouseAvailable = False
+        self.keyboardAvailable = False
         self._lastLocalActivity = 0.0
         self._thread = None
         self._ready = threading.Event()
@@ -173,9 +208,9 @@ class LocalMouseMonitor:
         if self._thread is not None:
             return self.available
         self._unknownIsRemote = unknownIsRemote
-        # 记录黑屏开始前已存在的本机鼠标；UU 存在时，新出现的未知设备按远程处理。
+        # 记录黑屏开始前已存在的本机键盘/鼠标；UU 存在时，新出现的未知设备按远程处理。
         self._knownLocalNames = {
-            name for name in listRawMouseDeviceNames() if not isRemoteMouseDevice(name)
+            name for name in _currentRawInputDeviceNames() if not isRemoteMouseDevice(name)
         }
         self._baselineLocalNames = set(self._knownLocalNames)
         self._thread = threading.Thread(target=self._run, name="NullSignalRawInput", daemon=True)
@@ -194,13 +229,15 @@ class LocalMouseMonitor:
             return
         self._unknownIsRemote = value
         self._deviceCache.clear()
-        current = listRawMouseDeviceNames()
         if value:
-            self._knownLocalNames = self._baselineLocalNames & current
+            # 不按当前设备列表收缩：省电暂时下线的本机设备恢复后仍须被识别。
+            self._knownLocalNames = set(self._baselineLocalNames)
         else:
-            self._knownLocalNames = {
-                name for name in current if not isRemoteMouseDevice(name)
+            trusted = {
+                name for name in _currentRawInputDeviceNames() if not isRemoteMouseDevice(name)
             }
+            self._baselineLocalNames |= trusted
+            self._knownLocalNames = set(self._baselineLocalNames)
 
     def stop(self):
         hwnd = self._hwnd
@@ -213,6 +250,10 @@ class LocalMouseMonitor:
 
     def hasRecentLocalActivity(self, maxAge: float = 0.75) -> bool:
         return self._lastLocalActivity > 0 and (time.monotonic() - self._lastLocalActivity) <= maxAge
+
+    def clearActivity(self):
+        """忽略黑屏启动/接管前的输入，避免启动黑屏的那次点击立刻把自己唤醒。"""
+        self._lastLocalActivity = 0.0
 
     def _run(self):
         hInstance = kernel32.GetModuleHandleW(None)
@@ -234,8 +275,16 @@ class LocalMouseMonitor:
             self._ready.set()
             return
         self._hwnd = hwnd
-        device = RAWINPUTDEVICE(0x01, 0x02, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, hwnd)
-        registered = bool(user32.RegisterRawInputDevices(ctypes.byref(device), 1, ctypes.sizeof(RAWINPUTDEVICE)))
+        flags = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY
+        mouse = RAWINPUTDEVICE(0x01, 0x02, flags, hwnd)
+        keyboard = RAWINPUTDEVICE(0x01, 0x06, flags, hwnd)
+        self.mouseAvailable = bool(
+            user32.RegisterRawInputDevices(ctypes.byref(mouse), 1, ctypes.sizeof(RAWINPUTDEVICE))
+        )
+        self.keyboardAvailable = bool(
+            user32.RegisterRawInputDevices(ctypes.byref(keyboard), 1, ctypes.sizeof(RAWINPUTDEVICE))
+        )
+        registered = self.mouseAvailable or self.keyboardAvailable
         self.available = registered
         self._ready.set()
         if not registered:
@@ -275,44 +324,59 @@ class LocalMouseMonitor:
         return user32.DefWindowProcW(hwnd, msg, wParam, lParam)
 
     def _handleDeviceChange(self):
-        # 设备热插拔后句柄可能复用：清空缓存，并只收缩/扩展可信的本机设备集合。
+        # 设备热插拔后句柄可能复用：清空缓存，但保留曾经确认过的本机设备。
         self._deviceCache.clear()
-        current = listRawMouseDeviceNames()
         if self._unknownIsRemote:
-            self._knownLocalNames &= current
+            self._knownLocalNames = set(self._baselineLocalNames)
         else:
-            self._knownLocalNames = {name for name in current if not isRemoteMouseDevice(name)}
+            trusted = {
+                name for name in _currentRawInputDeviceNames() if not isRemoteMouseDevice(name)
+            }
+            self._baselineLocalNames |= trusted
+            self._knownLocalNames = set(self._baselineLocalNames)
 
     def _handleInput(self, rawHandle):
         size = wintypes.UINT(0)
         headerSize = ctypes.sizeof(RAWINPUTHEADER)
         if user32.GetRawInputData(rawHandle, RID_INPUT, None, ctypes.byref(size), headerSize) != 0:
             return
-        if size.value < ctypes.sizeof(RAWINPUT):
+        if size.value < headerSize:
             return
         buffer = ctypes.create_string_buffer(size.value)
         copied = user32.GetRawInputData(rawHandle, RID_INPUT, buffer, ctypes.byref(size), headerSize)
         if copied != size.value:
             return
-        data = ctypes.cast(buffer, ctypes.POINTER(RAWINPUT)).contents
-        if data.header.dwType != RIM_TYPEMOUSE:
-            return
-        mouse = data.mouse
-        if mouse.lLastX == 0 and mouse.lLastY == 0 and mouse.usButtonFlags == 0:
-            return
-        deviceHandle = data.header.hDevice
+        header = ctypes.cast(buffer, ctypes.POINTER(RAWINPUTHEADER)).contents
+        deviceHandle = header.hDevice
         if not deviceHandle:
-            # SendInput / 部分远程工具注入的合成事件没有设备句柄，不作为本机物理鼠标唤醒。
+            # SendInput / 部分远程工具注入的合成事件没有设备句柄，不作为本机输入唤醒。
             return
+
+        if header.dwType == RIM_TYPEMOUSE:
+            if size.value < ctypes.sizeof(RAWINPUT):
+                return
+            mouse = ctypes.cast(buffer, ctypes.POINTER(RAWINPUT)).contents.mouse
+            if mouse.lLastX == 0 and mouse.lLastY == 0 and mouse.usButtonFlags == 0:
+                return
+        elif header.dwType == RIM_TYPEKEYBOARD:
+            if size.value < ctypes.sizeof(RAWINPUTKEYBOARD):
+                return
+            keyboard = ctypes.cast(buffer, ctypes.POINTER(RAWINPUTKEYBOARD)).contents.keyboard
+            # 只响应本机键盘按下（含长按重复）；抬起、空虚拟键码忽略。
+            if keyboard.VKey == 0 or (keyboard.Flags & RI_KEY_BREAK):
+                return
+            if keyboard.Message not in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                return
+        else:
+            return
+
         isRemote = self._deviceCache.get(deviceHandle)
         if isRemote is None:
             name = rawInputDeviceName(deviceHandle)
-            isLocal = isKnownLocalMouseDevice(name, self._knownLocalNames, self._unknownIsRemote)
+            isLocal = isKnownLocalInputDevice(name, self._knownLocalNames, self._unknownIsRemote)
             isRemote = not isLocal
             self._deviceCache[deviceHandle] = isRemote
             if isLocal:
                 self.deviceNames.add(name)
         if not isRemote:
             self._lastLocalActivity = time.monotonic()
-
-

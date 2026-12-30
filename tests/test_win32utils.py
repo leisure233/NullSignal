@@ -19,9 +19,12 @@ UU = DisplayTarget(
 
 
 class FakeMonitor:
+    activityAfterClear = False
+
     def __init__(self):
         self.available = True
         self.stopped = False
+        self.recentLocalActivity = False
 
     def start(self, timeout=2.0, unknownIsRemote=False):
         self.unknownIsRemote = unknownIsRemote
@@ -33,8 +36,11 @@ class FakeMonitor:
     def setUnknownIsRemote(self, value):
         self.unknownIsRemote = bool(value)
 
+    def clearActivity(self):
+        self.recentLocalActivity = self.activityAfterClear
+
     def hasRecentLocalActivity(self, maxAge=0.75):
-        return False
+        return self.recentLocalActivity
 
 
 class FakeClock:
@@ -139,6 +145,26 @@ def test_own_blackout_restores_original_physical_display_on_stop(monkeypatch):
     assert calls["disable"] == 1
     assert calls["errors"] == []
     assert calls["complete"] == 1
+
+
+def test_local_keyboard_or_mouse_activity_wakes_without_cursor_movement(monkeypatch):
+    calls, progress, complete, error = installFakes(
+        monkeypatch,
+        [classifyBlackout([PHYSICAL]), classifyBlackout([OWN]), classifyBlackout([OWN])],
+        uuPresent=False,
+    )
+    monkeypatch.setattr(FakeMonitor, "activityAfterClear", True)
+    thread = win32utils.executeBlackoutSequence(
+        onProgressCallback=progress, onCompleteCallback=complete, onErrorCallback=error,
+    )
+    thread.join(2.0)
+    assert not thread.is_alive()
+    assert calls["activate"] == [OWN.key]
+    assert calls["restore"] == [(PHYSICAL,)]
+    assert calls["disable"] == 1
+    assert calls["errors"] == []
+    assert calls["cleanupSuccess"] == [True]
+    assert any("本机键盘/鼠标动作" in text for text in calls["progress"])
 
 
 def test_uu_takeover_during_blackout_skips_physical_restore(monkeypatch):

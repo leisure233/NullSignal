@@ -203,7 +203,9 @@ def executeBlackoutSequence(
             activateOnlyTarget(ownTarget.key)
             uuManaged = False
             notifyState("ownBlackout")
-            report("已恢复硬件黑屏（本机鼠标移动或按快捷键可退出）")
+            if mouseMonitor is not None:
+                mouseMonitor.clearActivity()
+            report("已恢复硬件黑屏（本机键盘/鼠标操作或按快捷键可退出）")
 
         try:
             state = getCurrentBlackoutState()
@@ -246,14 +248,15 @@ def executeBlackoutSequence(
                 elif afterState.hasPhysicalDisplay or not afterState.isHostBlackedOut:
                     raise RuntimeError("切换后物理显示器仍处于活动状态，硬件黑屏未生效。")
                 else:
-                    report("已进入硬件黑屏（本机鼠标移动或按快捷键可退出）")
+                    report("已进入硬件黑屏（本机键盘/鼠标操作或按快捷键可退出）")
 
             mouseMonitor = LocalMouseMonitor()
             uuPresentOrUnknown = uuPresent is not False
             hasRawInput = mouseMonitor.start(unknownIsRemote=uuPresentOrUnknown)
+            mouseMonitor.clearActivity()
             useMouseWake = shouldUseMouseWake(hasRawInput, uuPresentOrUnknown)
             if not useMouseWake:
-                report("UU远程正在运行，已禁用鼠标唤醒；请按快捷键或使用托盘恢复", "orange")
+                report("UU远程正在运行，已禁用键鼠唤醒；请按快捷键或使用托盘恢复", "orange")
 
             lastPos = POINT()
             user32.GetCursorPos(ctypes.byref(lastPos))
@@ -335,15 +338,17 @@ def executeBlackoutSequence(
                     continue
 
                 moved = abs(currentPos.x - lastPos.x) > 5 or abs(currentPos.y - lastPos.y) > 5
-                if moved and useMouseWake:
+                localInput = False
+                if useMouseWake:
                     if hasRawInput:
-                        if mouseMonitor.hasRecentLocalActivity():
-                            report("检测到本机鼠标动作，正在恢复显示...")
-                            break
+                        # 键盘按下、鼠标移动/按键都会刷新本机输入时间戳，不依赖光标是否移动。
+                        localInput = mouseMonitor.hasRecentLocalActivity()
                     else:
                         # Raw Input 不可用且本机没有 UU 进程时，保持旧版鼠标唤醒行为。
-                        report("检测到动作，正在恢复显示...")
-                        break
+                        localInput = moved
+                if localInput:
+                    report("检测到本机键盘/鼠标动作，正在恢复显示...")
+                    break
                 lastPos = currentPos
 
         except Exception as e:

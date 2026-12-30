@@ -130,13 +130,16 @@ def isRemoteMouseDevice(deviceName: str) -> bool:
     return any(marker in text for marker in _REMOTE_MOUSE_MARKERS)
 
 
-def isKnownLocalMouseDevice(deviceName: str, knownLocalNames, unknownIsRemote: bool) -> bool:
-    """只接受已确认的本机鼠标；UU 存在时，黑屏期间新出现的未知设备按远程处理。"""
+def isKnownLocalInputDevice(deviceName: str, knownLocalNames, unknownIsRemote: bool) -> bool:
+    """只接受已确认的本机键盘/鼠标；UU 存在时，黑屏期间新出现的未知设备按远程处理。"""
     if isRemoteMouseDevice(deviceName):
         return False
     if deviceName in knownLocalNames:
         return True
     return not unknownIsRemote
+
+
+isKnownLocalMouseDevice = isKnownLocalInputDevice
 
 
 def shouldUseMouseWake(hasRawInput: bool, uuRemotePresent: bool) -> bool:
